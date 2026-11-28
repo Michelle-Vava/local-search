@@ -1,0 +1,8 @@
+[package]
+name = "local-search"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, offline search engine for your own files"
+license = "MIT"
+
+[dependencies]
