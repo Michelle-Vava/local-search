@@ -21,7 +21,7 @@ I keep losing things across dozens of repos and folders. Tools like `grep` find 
 | 7 | Web interface | Local web page with highlighted snippets, built in TypeScript | Browser tests |
 | 8 | More file types | PDFs and Word documents | Extracted text compared with reference tools |
 
-**Status:** stage 1.
+**Status:** stages 1 and 2.
 
 ## How stage 1 works
 
@@ -30,6 +30,14 @@ I keep losing things across dozens of repos and folders. Tools like `grep` find 
 3. **Build an inverted index.** For every word, store which files contain it and how many times. This is the same core idea web search engines use.
 4. **Rank with BM25.** The standard relevance formula: a file scores higher when it mentions your words more often, when the words are rare across all files, and when the file isn't padded with lots of other text.
 
+## How stage 2 works
+
+1. **Save the index.** After a search, the index is saved to `~/.cache/local-search/<id>.idx`, one file per searched folder. It stores each file's path, size, modification time and word counts, not the file contents.
+2. **Reuse it next time.** On the next search, only files whose size or modification time changed are read again. New files are added and deleted files are dropped. Binary files are remembered too, so they aren't re-checked every run.
+3. **Stay correct.** An updated index is always identical to one built from scratch, and a test checks exactly that. If the saved index is missing, damaged or from an older version, it's rebuilt automatically.
+
+Like `git`, it detects changes by size and modification time. An edit that keeps both exactly the same won't be noticed; use `--rebuild` if you ever need to force a full re-read.
+
 ## Running it
 
 You need Rust (https://rustup.rs).
@@ -37,10 +45,11 @@ You need Rust (https://rustup.rs).
 ```bash
 cargo run --release -- <folder> <search words...>
 cargo run --release -- ~/el-nino-sim recharge oscillator
+cargo run --release -- --rebuild ~/el-nino-sim recharge   # ignore the saved index
 cargo test
 ```
 
-It prints how long indexing and searching took, then the top 10 files with a score and the first matching line.
+It prints how many files were new, changed, removed or unchanged, how long indexing and searching took, then the top 10 files with a score and the first matching line.
 
 ## References
 

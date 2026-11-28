@@ -1,20 +1,37 @@
-//! The inverted index and BM25 ranking.
+//! The inverted index, BM25 ranking, and incremental updates.
 
 use crate::tokenize::tokenize;
+use crate::walk::{self, FileMeta};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// BM25 settings: how quickly repeat mentions stop adding score (K1),
 /// and how much long files are penalized (B). These are the standard defaults.
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-/// One indexed file.
+/// One indexed file: where it is, and how often each word appears in it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
-    pub path: PathBuf,
-    pub text: String,
-    /// Number of terms in the file.
+    pub meta: FileMeta,
+    /// Number of words in the file.
     pub len: u32,
+    /// Each distinct word and how many times it appears, sorted by word.
+    pub terms: Vec<(String, u32)>,
+}
+
+impl Doc {
+    pub fn from_text(meta: FileMeta, text: &str) -> Self {
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut len = 0;
+        for term in tokenize(text) {
+            *counts.entry(term).or_insert(0) += 1;
+            len += 1;
+        }
+        let mut terms: Vec<(String, u32)> = counts.into_iter().collect();
+        terms.sort();
+        Self { meta, len, terms }
+    }
 }
 
 /// One search result.
@@ -24,34 +41,50 @@ pub struct Hit {
     pub score: f64,
 }
 
-/// For every term, the files that contain it. This is what makes search fast:
+/// What an update did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateStats {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+}
+
+impl UpdateStats {
+    pub fn any_changes(&self) -> bool {
+        self.added + self.changed + self.removed > 0
+    }
+}
+
+/// For every word, the files that contain it. This is what makes search fast:
 /// a query only looks at the files listed under its words, never at every file.
+#[derive(Debug, Default)]
 pub struct Index {
+    /// The folder this index covers.
+    pub root: PathBuf,
+    /// Indexed text files, sorted by path. A file's position here is its doc id.
     pub docs: Vec<Doc>,
-    /// term -> list of (doc id, times the term appears in that doc)
+    /// Files that were looked at but aren't text (binary, not UTF-8). Remembered so
+    /// they aren't re-read every run.
+    pub skipped: Vec<FileMeta>,
+    /// word -> list of (doc id, times the word appears in that doc)
     postings: HashMap<String, Vec<(u32, u32)>>,
     avg_len: f64,
 }
 
 impl Index {
-    pub fn build(files: Vec<(PathBuf, String)>) -> Self {
-        let mut docs = Vec::with_capacity(files.len());
+    /// Assemble an index from its files. The word lookup table is rebuilt from the
+    /// per-file word counts, so it never needs to be saved.
+    pub fn from_parts(root: PathBuf, docs: Vec<Doc>, skipped: Vec<FileMeta>) -> Self {
         let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
-
-        for (id, (path, text)) in files.into_iter().enumerate() {
-            let id = id as u32;
-            let mut counts: HashMap<String, u32> = HashMap::new();
-            let mut len = 0;
-            for term in tokenize(&text) {
-                *counts.entry(term).or_insert(0) += 1;
-                len += 1;
+        for (id, doc) in docs.iter().enumerate() {
+            for (term, count) in &doc.terms {
+                postings
+                    .entry(term.clone())
+                    .or_default()
+                    .push((id as u32, *count));
             }
-            for (term, count) in counts {
-                postings.entry(term).or_default().push((id, count));
-            }
-            docs.push(Doc { path, text, len });
         }
-
         let total: u64 = docs.iter().map(|d| d.len as u64).sum();
         let avg_len = if docs.is_empty() {
             0.0
@@ -59,19 +92,79 @@ impl Index {
             total as f64 / docs.len() as f64
         };
         Self {
+            root,
             docs,
+            skipped,
             postings,
             avg_len,
         }
     }
 
-    /// Number of distinct terms in the index.
+    /// Index every file under `root` from scratch. The app itself always goes through
+    /// `update` (starting from an empty index on a rebuild), so only the tests use this.
+    #[cfg(test)]
+    pub fn build(root: &Path) -> Self {
+        Self::default().update(root).0
+    }
+
+    /// A new index for `root` that reuses this one wherever files haven't changed.
+    ///
+    /// A file counts as unchanged when its size and modification time are the same as last
+    /// time; only new and changed files are read. The result is always identical to
+    /// `Index::build(root)`.
+    pub fn update(&self, root: &Path) -> (Index, UpdateStats) {
+        let old_docs: HashMap<&Path, &Doc> = self
+            .docs
+            .iter()
+            .map(|d| (d.meta.path.as_path(), d))
+            .collect();
+        let old_skipped: HashMap<&Path, &FileMeta> = self
+            .skipped
+            .iter()
+            .map(|m| (m.path.as_path(), m))
+            .collect();
+
+        let mut stats = UpdateStats::default();
+        let mut docs = Vec::new();
+        let mut skipped = Vec::new();
+
+        for meta in walk::list_files(root) {
+            let old_doc = old_docs.get(meta.path.as_path()).copied();
+            let previous = old_doc
+                .map(|d| &d.meta)
+                .or_else(|| old_skipped.get(meta.path.as_path()).copied());
+
+            match previous {
+                Some(prev) if *prev == meta => {
+                    stats.unchanged += 1;
+                    match old_doc {
+                        Some(doc) => docs.push(doc.clone()),
+                        None => skipped.push(meta),
+                    }
+                    continue;
+                }
+                Some(_) => stats.changed += 1,
+                None => stats.added += 1,
+            }
+
+            match walk::read_text(&meta.path) {
+                Some(text) => docs.push(Doc::from_text(meta, &text)),
+                None => skipped.push(meta),
+            }
+        }
+
+        let before = self.docs.len() + self.skipped.len();
+        stats.removed = before - (stats.unchanged + stats.changed);
+        (Index::from_parts(root.to_path_buf(), docs, skipped), stats)
+    }
+
+    /// Number of distinct words in the index.
     pub fn term_count(&self) -> usize {
         self.postings.len()
     }
 
-    /// How much a term is worth: rare terms count more than common ones.
-    /// The `+ 1.0` keeps it positive even for terms in almost every file.
+    /// How much a word is worth: rare words count more than common ones.
+    /// The `+ 1.0` keeps it positive even for words in almost every file.
     fn idf(&self, docs_with_term: usize) -> f64 {
         let n = self.docs.len() as f64;
         let df = docs_with_term as f64;
@@ -110,34 +203,58 @@ impl Index {
         hits
     }
 
-    /// The first line of a file that contains a query word, as (line number, text).
+    /// The first line of a result file that contains a query word, as (line number, text).
+    /// Reads the file from disk, since the index doesn't keep file contents.
     pub fn snippet(&self, doc: u32, query: &str) -> Option<(usize, String)> {
-        let terms: Vec<String> = tokenize(query).collect();
-        self.docs[doc as usize]
-            .text
-            .lines()
-            .enumerate()
-            .find(|(_, line)| tokenize(line).any(|word| terms.contains(&word)))
-            .map(|(i, line)| (i + 1, line.trim().chars().take(120).collect()))
+        let text = walk::read_text(&self.docs[doc as usize].meta.path)?;
+        snippet_in(&text, query)
     }
+}
+
+/// The first line of `text` that contains a query word, as (line number, text).
+fn snippet_in(text: &str, query: &str) -> Option<(usize, String)> {
+    let terms: Vec<String> = tokenize(query).collect();
+    text.lines()
+        .enumerate()
+        .find(|(_, line)| tokenize(line).any(|word| terms.contains(&word)))
+        .map(|(i, line)| (i + 1, line.trim().chars().take(120).collect()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn index_of(texts: &[&str]) -> Index {
-        Index::build(
-            texts
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (PathBuf::from(format!("doc{i}.txt")), t.to_string()))
-                .collect(),
-        )
+        let docs = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let meta = FileMeta {
+                    path: PathBuf::from(format!("doc{i}.txt")),
+                    size: t.len() as u64,
+                    modified_ns: 0,
+                };
+                Doc::from_text(meta, t)
+            })
+            .collect();
+        Index::from_parts(PathBuf::new(), docs, Vec::new())
     }
 
     fn doc_ids(hits: &[Hit]) -> Vec<u32> {
         hits.iter().map(|h| h.doc).collect()
+    }
+
+    fn scores(index: &Index, query: &str) -> Vec<(u32, f64)> {
+        index.search(query, 100).iter().map(|h| (h.doc, h.score)).collect()
+    }
+
+    /// A fresh, empty folder for one test.
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("local-search-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
     }
 
     #[test]
@@ -158,7 +275,7 @@ mod tests {
     fn bm25_matches_hand_calculation() {
         let idx = index_of(&["rust ocean", "ocean"]);
         // 2 files, "rust" in 1 of them: idf = ln((2 - 1 + 0.5) / (1 + 0.5) + 1) = ln(2)
-        // file 0 has 2 terms, average is 1.5: length factor = 0.25 + 0.75 * 2 / 1.5 = 1.25
+        // file 0 has 2 words, average is 1.5: length factor = 0.25 + 0.75 * 2 / 1.5 = 1.25
         // score = ln(2) * 1 * 2.2 / (1 + 1.2 * 1.25) = ln(2) * 2.2 / 2.5
         let expected = 2f64.ln() * 2.2 / 2.5;
         let hits = idx.search("rust", 10);
@@ -184,9 +301,7 @@ mod tests {
     #[test]
     fn queries_ignore_case_and_repeated_words() {
         let idx = index_of(&["Ocean", "land"]);
-        let once = idx.search("ocean", 10);
-        let repeated = idx.search("OCEAN ocean", 10);
-        assert_eq!(once[0].score, repeated[0].score);
+        assert_eq!(scores(&idx, "ocean"), scores(&idx, "OCEAN ocean"));
     }
 
     #[test]
@@ -198,7 +313,56 @@ mod tests {
 
     #[test]
     fn snippet_points_at_first_matching_line() {
-        let idx = index_of(&["line one\nthe Kelvin wave\nmore"]);
-        assert_eq!(idx.snippet(0, "kelvin"), Some((2, "the Kelvin wave".to_string())));
+        let text = "line one\nthe Kelvin wave\nmore";
+        assert_eq!(snippet_in(text, "kelvin"), Some((2, "the Kelvin wave".to_string())));
+        assert_eq!(snippet_in(text, "rossby"), None);
+    }
+
+    #[test]
+    fn update_matches_a_fresh_rebuild() {
+        let root = temp_root("update");
+        fs::write(root.join("a.txt"), "ocean wave").unwrap();
+        fs::write(root.join("b.txt"), "kelvin wave").unwrap();
+        fs::write(root.join("c.txt"), "unchanged file").unwrap();
+        let before = Index::build(&root);
+
+        // One file changes (and gets longer, so its size changes), one is deleted,
+        // one text file and one binary file are added.
+        fs::write(root.join("a.txt"), "ocean wave ocean rossby").unwrap();
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::write(root.join("d.txt"), "new rossby file").unwrap();
+        fs::write(root.join("e.bin"), [0u8, 1, 2]).unwrap();
+
+        let (updated, stats) = before.update(&root);
+        let fresh = Index::build(&root);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(
+            stats,
+            UpdateStats {
+                added: 2,
+                changed: 1,
+                removed: 1,
+                unchanged: 1
+            }
+        );
+        assert_eq!(updated.docs, fresh.docs);
+        assert_eq!(updated.skipped, fresh.skipped);
+        assert_eq!(scores(&updated, "rossby ocean"), scores(&fresh, "rossby ocean"));
+    }
+
+    #[test]
+    fn nothing_changed_means_nothing_is_read_again() {
+        let root = temp_root("unchanged");
+        fs::write(root.join("a.txt"), "ocean").unwrap();
+        fs::write(root.join("b.bin"), [0u8, 1]).unwrap();
+        let first = Index::build(&root);
+        let (second, stats) = first.update(&root);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert!(!stats.any_changes());
+        assert_eq!(stats.unchanged, 2);
+        assert_eq!(second.docs, first.docs);
+        assert_eq!(second.skipped, first.skipped);
     }
 }
